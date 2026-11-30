@@ -8,7 +8,7 @@ applying to each expansion separately.
 
 Node ids:
   * a window is its HWND in decimal (the ``Handle`` column of the window list);
-  * an element is ``"<hwnd>.<n>"``, issued by a per-process :class:`NodeRegistry` that remembers
+  * an element is ``"<hwnd>:<n>"``, issued by a per-process :class:`NodeRegistry` that remembers
     how to find the element again (child-index path from the window plus UIA RuntimeId).
 
 An id is re-resolved against the live UI on every use and verified by RuntimeId, so a stale id
@@ -56,7 +56,7 @@ OUTLINE_CONTAINER_TYPE_NAMES = frozenset(
 # counted as hidden children — otherwise every button would advertise a useless "[+1]".
 _TRIVIAL_CHILD_TYPE_NAMES = frozenset(["TextControl", "ImageControl"])
 
-_NODE_ID_RE = re.compile(r"^\s*(\d+)(?:\.(\d+))?\s*$")
+_NODE_ID_RE = re.compile(r"^\s*(\d+)(?::(\d+))?\s*$")
 
 
 class NodeLookupError(ValueError):
@@ -98,6 +98,13 @@ def parse_node_id(value: Any) -> tuple[int, Optional[str]]:
     """Split a node id into ``(hwnd, element_id)``; ``element_id`` is None for a window."""
     if isinstance(value, bool):
         raise NodeLookupError("BAD_NODE_ID", f"{value!r} is not a node id")
+    if isinstance(value, float):
+        # "658220:12" must never round-trip through a number: as 658220.10 vs 658220.1 a
+        # decimal id would silently address another element.
+        raise NodeLookupError(
+            "BAD_NODE_ID",
+            f"{value!r} is a number; pass node ids as strings exactly as Snapshot prints them",
+        )
     if isinstance(value, int):
         if value <= 0:
             raise NodeLookupError("BAD_NODE_ID", f"{value!r} is not a node id")
@@ -109,14 +116,14 @@ def parse_node_id(value: Any) -> tuple[int, Optional[str]]:
         raise NodeLookupError(
             "BAD_NODE_ID",
             f"{value!r} is not a node id; use a window id like \"658220\" or an element id "
-            "like \"658220.12\" from a Snapshot",
+            "like \"658220:12\" from a Snapshot",
         )
     hwnd = int(match.group(1))
     if hwnd <= 0:
         raise NodeLookupError("BAD_NODE_ID", f"{value!r} is not a node id")
     if match.group(2) is None:
         return hwnd, None
-    return hwnd, f"{hwnd}.{int(match.group(2))}"
+    return hwnd, f"{hwnd}:{int(match.group(2))}"
 
 
 def visible_text(text: str) -> str:
@@ -169,7 +176,7 @@ class NodeRegistry:
                 return existing
         seq = self._next_seq.get(ref.hwnd, 0) + 1
         self._next_seq[ref.hwnd] = seq
-        node_id = f"{ref.hwnd}.{seq}"
+        node_id = f"{ref.hwnd}:{seq}"
         self._refs[node_id] = ref
         if identity is not None:
             self._by_identity[identity] = node_id

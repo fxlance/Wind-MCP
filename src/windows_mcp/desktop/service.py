@@ -697,13 +697,18 @@ class Desktop:
         """Return the legacy list index a label stands for, or None for an outline node id.
 
         Integers index the last Snapshot's element list as before. Strings are outline node
-        ids ("<hwnd>" or "<hwnd>.<n>"), except a short all-digit string, which some clients
-        send for an integer (real HWNDs are never below 0x10000).
+        ids ("<hwnd>" or "<hwnd>:<n>"), except a short all-digit string, which some clients
+        send for an integer. Real HWNDs are never below 0x10000 and element lists never
+        reach it, so that bound also lets a bare integer HWND name a window.
         """
         if isinstance(label, bool):
             raise IndexError(f"Label {label} out of range")
         if isinstance(label, int):
-            return label
+            return label if label < 0x10000 else None
+        if isinstance(label, float):
+            raise ValueError(
+                f"label {label!r} is a number; pass element ids as strings, e.g. \"658220:12\""
+            )
         text = str(label).strip()
         if text.isdigit() and int(text) < 0x10000:
             return int(text)

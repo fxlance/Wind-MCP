@@ -1269,15 +1269,24 @@ class Tree:
             status = getattr(window.status, 'value', window.status) or ''
             holder.add_child(self._top_window_node(window.handle, window.name, str(status), window.bounding_box,
                                                    is_active, excluded, element_cache_req))
+        own_pid = os.getpid()
+        screen = self.screen_box
         for handle in other_handles:
             if handle in seen:
                 continue
             seen.add(handle)
             try:
+                # Wind's own overlays (capture frame, flash) are not part of the user's desktop.
+                if win32process.GetWindowThreadProcessId(handle)[1] == own_pid:
+                    continue
                 control = ControlFromHandle(handle)
                 rect = control.BoundingRectangle
-                # Shell helper windows (1x1 thumbnails, 4-px edge strips) are not targets.
+                # Shell helper windows (1x1 thumbnails, 4-px edge strips, parked off-screen
+                # helpers) are not targets.
                 if rect.width() < 8 or rect.height() < 8:
+                    continue
+                if (rect.right <= screen.left or rect.left >= screen.right
+                        or rect.bottom <= screen.top or rect.top >= screen.bottom):
                     continue
                 class_name = control.ClassName or ''
                 name = self.app_name_correction(class_name)

@@ -64,7 +64,7 @@ The codebase follows a layered service architecture under `src/windows_mcp/`:
 - Mouse/keyboard input uses UIA (same coordinate space as BoundingRectangle; no DPI mismatch)
 - Screenshot is the preferred fast visual-context tool; Snapshot is the heavier path for UI element ids and DOM extraction
 - Browser detection (Chrome, Edge, Firefox) triggers special DOM extraction mode in Snapshot
-- Snapshot's UI tree is expandable (`tree/outline.py`): without `node` it lists top-level windows (id = HWND, `[+N]` hidden children); `node="<id>"` + `depth` (default 2) expands one subtree with its own element budget; element ids `"<hwnd>.<n>"` come from a per-process registry (child path + RuntimeId) and are re-resolved and verified on every use (`NODE_GONE` / `UNKNOWN_NODE`). `depth=-1` without `node` keeps the legacy full tree. Click/Type/Scroll/Move/MultiSelect/MultiEdit accept these ids as `label`.
+- Snapshot's UI tree is expandable (`tree/outline.py`): without `node` it lists top-level windows (id = HWND, `[+N]` hidden children); `node="<id>"` + `depth` (default 2) expands one subtree with its own element budget; element ids `"<hwnd>:<n>"` come from a per-process registry (child path + RuntimeId) and are re-resolved and verified on every use (`NODE_GONE` / `UNKNOWN_NODE`). `depth=-1` without `node` keeps the legacy full tree. Click/Type/Scroll/Move/MultiSelect/MultiEdit accept these ids as `label`.
 - Fuzzy string matching (`thefuzz`) is used for element name matching
 - UI element fetching has retry logic (`THREAD_MAX_RETRIES=3` in tree service)
 - The server supports stdio, SSE, and streamable HTTP transports

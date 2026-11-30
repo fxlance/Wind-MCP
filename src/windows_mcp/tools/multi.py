@@ -89,7 +89,7 @@ def register(mcp, *, get_desktop, get_analytics):
                     label_id = item[0]
                     if isinstance(label_id, bool) or not isinstance(label_id, (int, str)):
                         raise TypeError(label_id)
-                    if isinstance(label_id, str) and "." not in label_id:
+                    if isinstance(label_id, str) and ":" not in label_id:
                         label_id = int(label_id) if int(label_id) < 0x10000 else label_id.strip()
                     processed_labels.append((label_id, item[1]))
                 except (ValueError, TypeError):

@@ -222,7 +222,7 @@ def register(
         name="Click",
         description=(
             "Performs mouse clicks at specified coordinates [x, y] or passing a UI element's label/id "
-            "(an element id from Snapshot such as \"658220.12\" is re-read from the live UI). "
+            "(an element id from Snapshot such as \"658220:12\" is re-read from the live UI). "
             "Supports button types: 'left' for selection/activation, 'right' for context menus, 'middle'. "
             "Supports clicks: 0=hover only (no click), 1=single click (select/focus), 2=double click (open/activate). "
             "Provide either loc or label."

@@ -113,10 +113,10 @@ class TestParseNodeId:
     def test_window_and_element_ids(self):
         assert parse_node_id("658220") == (658220, None)
         assert parse_node_id(658220) == (658220, None)
-        assert parse_node_id(" 658220.12 ") == (658220, "658220.12")
-        assert parse_node_id("658220.012") == (658220, "658220.12")
+        assert parse_node_id(" 658220:12 ") == (658220, "658220:12")
+        assert parse_node_id("658220:012") == (658220, "658220:12")
 
-    @pytest.mark.parametrize("value", ["", "abc", "1.2.3", "-5", "0", True, 0, None, 1.5])
+    @pytest.mark.parametrize("value", ["", "abc", "1:2:3", "658220.12", "-5", "0", True, 0, None, 1.5])
     def test_rejects_garbage(self, value):
         with pytest.raises(NodeLookupError) as info:
             parse_node_id(value)
@@ -131,15 +131,15 @@ class TestNodeRegistry:
         again = registry.register(NodeRef(7, (1,), (42, 1), "Button", "a"))
         other = registry.register(NodeRef(7, (2,), (42, 2), "Button", "b"))
         foreign = registry.register(NodeRef(8, (0,), (42, 1), "Button", "a"))
-        assert first == again == "7.1"
-        assert other == "7.2"
-        assert foreign == "8.1"
-        assert registry.get("7.1").path == (1,)
+        assert first == again == "7:1"
+        assert other == "7:2"
+        assert foreign == "8:1"
+        assert registry.get("7:1").path == (1,)
 
     def test_without_runtime_id_every_registration_is_new(self):
         registry = NodeRegistry()
-        assert registry.register(NodeRef(7, (0,), None, "Text", "a")) == "7.1"
-        assert registry.register(NodeRef(7, (0,), None, "Text", "a")) == "7.2"
+        assert registry.register(NodeRef(7, (0,), None, "Text", "a")) == "7:1"
+        assert registry.register(NodeRef(7, (0,), None, "Text", "a")) == "7:2"
 
     def test_unknown_and_evicted_ids_fail_with_unknown_node(self):
         registry = NodeRegistry(max_entries=2)
@@ -149,7 +149,7 @@ class TestNodeRegistry:
         assert info.value.code == "UNKNOWN_NODE"
         assert registry.get(ids[2]).name == "2"
         # An evicted element gets a fresh id, never the old one back.
-        assert registry.register(NodeRef(7, (0,), (42, 0), "Button", "0")) == "7.4"
+        assert registry.register(NodeRef(7, (0,), (42, 0), "Button", "0")) == "7:4"
 
 
 class TestTextHelpers:
@@ -172,7 +172,7 @@ class TestResolveTreeMode:
         assert resolve_tree_mode(None, 3, False) == ("top", None)
         assert resolve_tree_mode(None, -1, False) == ("full", None)
         assert resolve_tree_mode(None, None, True) == ("full", None)
-        assert resolve_tree_mode("7.2", None, False) == ("outline", None)
+        assert resolve_tree_mode("7:2", None, False) == ("outline", None)
         assert resolve_tree_mode(7, "-1", False) == ("outline", -1)
         assert resolve_tree_mode("  ", None, False) == ("top", None)
 
@@ -188,7 +188,7 @@ class TestOutlineExpansion:
         assert lines[0] == '[7000] window "App"  (0,0,400,400)'
         text = "\n".join(lines)
         # Named containers are levels; the unnamed wrapper is transparent.
-        assert '[7000.1] toolbar "Tools"' in text
+        assert '[7000:1] toolbar "Tools"' in text
         assert 'pane "Items"\n' in text and "item3" in text
         # Leaves at depth 2 are shown; btn0's only child repeats its label: no "[+1]".
         assert 'button "btn0"  [action: click]' in text and "btn0\"  [action: click]  [+" not in text
@@ -205,7 +205,7 @@ class TestOutlineExpansion:
         assert lines[0].startswith(f"[{items_id}] ")
         assert sum("item" in line for line in lines[1:]) == 4
         # The container kept its id; its children got fresh ones under the same window.
-        assert all(line.split("[", 1)[1].startswith("7000.") for line in lines[1:])
+        assert all(line.split("[", 1)[1].startswith("7000:") for line in lines[1:])
 
     def test_budget_applies_per_expansion(self, tree_instance, ui, monkeypatch):
         monkeypatch.setattr("windows_mcp.tree.service.resolve_max_tree_elements", lambda env=None: 4)
@@ -245,7 +245,7 @@ class TestOutlineExpansion:
             tree_instance.get_outline_state("7001", 2)
         assert info.value.code == "NODE_GONE"
         with pytest.raises(NodeLookupError) as info:
-            tree_instance.resolve_node_center("7000.999")
+            tree_instance.resolve_node_center("7000:999")
         assert info.value.code == "UNKNOWN_NODE"
 
     def test_words_only_for_the_expanded_element(self, tree_instance, ui, monkeypatch):
@@ -330,9 +330,9 @@ class TestDesktopLabels:
 
     def test_string_ids_resolve_through_the_outline(self):
         desktop = self._desktop()
-        assert desktop.get_coordinates_from_label("658220.4") == (11, 22)
+        assert desktop.get_coordinates_from_label("658220:4") == (11, 22)
         assert desktop.get_coordinates_from_label("658220") == (11, 22)
-        assert desktop.get_coordinates_from_labels(["658220.4", "658220.5"]) == [(11, 22), (11, 22)]
+        assert desktop.get_coordinates_from_labels(["658220:4", "658220:5"]) == [(11, 22), (11, 22)]
 
     def test_integers_and_short_digit_strings_stay_list_indexes(self):
         desktop = self._desktop()
@@ -341,3 +341,37 @@ class TestDesktopLabels:
         with pytest.raises(ValueError, match="Snapshot first"):
             desktop.get_coordinates_from_label("3")
         desktop.tree.resolve_node_center.assert_not_called()
+
+    def test_large_integers_name_windows_and_floats_are_refused(self):
+        desktop = self._desktop()
+        assert desktop.get_coordinates_from_label(658220) == (11, 22)
+        desktop.tree.resolve_node_center.assert_called_with(658220)
+        with pytest.raises(ValueError, match="as strings"):
+            desktop.get_coordinates_from_label(658220.12)
+
+
+class TestTopLevel:
+    def test_skips_own_overlays_offscreen_helpers_and_slivers(self, tree_instance, monkeypatch):
+        import os
+
+        rects = {1: Rect(0, 0, 800, 600), 2: Rect(0, 0, 1920, 28), 3: Rect(-32000, -32000, -31984, -31984),
+                 4: Rect(15, 0, 1920, 4)}
+        names = {1: "Taskbar", 2: "windows-mcp-flash", 3: "NarratorHelperWindow", 4: "Edge"}
+
+        def control_from_handle(handle):
+            control = MagicMock()
+            control.BoundingRectangle = rects[handle]
+            control.Name = names[handle]
+            control.ClassName = "Shell_TrayWnd" if handle == 1 else "Other"
+            return control
+
+        monkeypatch.setattr("windows_mcp.tree.service.ControlFromHandle", control_from_handle)
+        monkeypatch.setattr("windows_mcp.tree.service.win32process.GetWindowThreadProcessId",
+                            lambda handle: (0, os.getpid() if handle == 2 else 4242))
+        monkeypatch.setattr("windows_mcp.tree.service.CachedControlHelper.get_cached_children",
+                            lambda node, req=None: [MagicMock(), MagicMock()])
+        monkeypatch.setattr("windows_mcp.tree.service._excluded_process_names", lambda env=None: set())
+        state = tree_instance.get_top_level_state([], [1, 2, 3, 4])
+        text = state.semantic_tree_to_string()
+        assert '[1] window "Taskbar"  (0,0,800,600)  [+2]' in text
+        assert "windows-mcp-flash" not in text and "Narrator" not in text and "Edge" not in text
