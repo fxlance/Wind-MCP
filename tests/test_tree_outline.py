@@ -271,7 +271,7 @@ class TestOutlineExpansion:
             tree_instance.resolve_node_center("7000:999")
         assert info.value.code == "UNKNOWN_NODE"
 
-    def test_words_only_for_the_expanded_element(self, tree_instance, ui, monkeypatch):
+    def test_words_only_on_request_for_the_expanded_element(self, tree_instance, ui, monkeypatch):
         from windows_mcp.uia import EditControl
 
         edit = _control("EditControl", "Message", (0, 0, 100, 20), (42, 50))
@@ -288,9 +288,29 @@ class TestOutlineExpansion:
         assert calls == []
         edit_id = next(n.metadata["node_id"] for n in state.interactive_nodes
                        if n.control_type.lower() == "edit")
-        expanded = "\n".join(_lines(tree_instance.get_outline_state(edit_id, 1)))
+        plain = "\n".join(_lines(tree_instance.get_outline_state(edit_id, 1)))
+        assert calls == [] and "hello" not in plain  # expanding the edit itself is not enough
+        expanded = "\n".join(_lines(tree_instance.get_outline_state(edit_id, 1, words=True)))
         assert calls == [1]
         assert 'word "hello"' in expanded
+
+
+class TestDocumentWordCount:
+    def test_document_is_one_line_with_its_word_count(self, tree_instance, ui):
+        from windows_mcp.uia import DocumentControl
+
+        doc = _control("DocumentControl", "Chat", (0, 0, 300, 300), (42, 60))
+        doc.__class__ = DocumentControl
+        words_called = []
+        doc.GetAllWordBoundingBoxes = lambda: words_called.append(1) or []
+        doc.GetPattern.return_value.DocumentRange.GetText.return_value = "one two three " * 10
+        doc.GetPattern.return_value.GetSelection.return_value = []
+        doc._children = [_control("ButtonControl", "Copy", (0, 0, 9, 9), (42, 61))]
+        ui["toolbar"]._children = [doc]
+        text = "\n".join(_lines(tree_instance.get_outline_state("7000", 2)))
+        line = next(line for line in text.splitlines() if 'document "Chat"' in line)
+        assert line.endswith("[words:30]  [+1]")
+        assert words_called == []
 
 
 class TestOutlineInTraversal:

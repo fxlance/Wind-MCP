@@ -86,6 +86,7 @@ def capture_desktop_state(
     tree_mode: str = "full",
     node: str | int | None = None,
     depth: int | None = None,
+    words: bool = False,
 ):
     profile_enabled = _snapshot_profile_enabled()
     profile_started_at = time.perf_counter()
@@ -117,6 +118,7 @@ def capture_desktop_state(
         tree_mode=tree_mode,
         node=node,
         depth=depth,
+        words=words,
     )
     if profile_enabled:
         desktop_state_ms = (time.perf_counter() - stage_started_at) * 1000

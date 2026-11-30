@@ -100,6 +100,7 @@ class Desktop:
         tree_mode: Literal["full", "top", "outline"] = "full",
         node: str | int | None = None,
         depth: int | None = None,
+        words: bool = False,
     ) -> DesktopState:
         """Capture the desktop.
 
@@ -214,7 +215,7 @@ class Desktop:
                 tree_state = self.tree.get_top_level_state(app_windows, shell_handles)
             elif tree_mode == "outline":
                 tree_state = self.tree.get_outline_state(
-                    node, DEFAULT_EXPAND_DEPTH if depth is None else depth
+                    node, DEFAULT_EXPAND_DEPTH if depth is None else depth, words=words
                 )
             else:
                 tree_state = self.tree.get_state(

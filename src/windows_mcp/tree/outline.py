@@ -29,6 +29,8 @@ DEFAULT_EXPAND_DEPTH = 2
 FULL_TREE_DEPTH = -1
 MAX_REGISTRY_ENTRIES = 20000
 MAX_TEXT_CHARS = 300
+# Text read to count a document's words; longer documents are reported as "<count>+".
+WORD_COUNT_TEXT_LIMIT = 100_000
 
 # Control types that become an outline level when they carry a name. Unnamed ones stay
 # transparent: their children are lifted into the nearest named ancestor.
@@ -91,7 +93,8 @@ class OutlineContext:
     hwnd: int
     max_depth: int
     pending_root: bool = True
-    root_words: bool = True
+    # Word boxes (one node per visible word) only on explicit request for the expanded element.
+    root_words: bool = False
 
 
 def parse_node_id(value: Any) -> tuple[int, Optional[str]]:

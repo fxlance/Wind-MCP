@@ -46,6 +46,9 @@ def _node_meta_str(metadata: dict[str, Any]) -> str:
     shortcut = metadata.get("shortcut")
     if shortcut:
         parts.append(f"shortcut:{shortcut}")
+    word_count = metadata.get("word_count")
+    if word_count:
+        parts.append(f"words:{word_count}")
     if not parts:
         return ""
     return "  " + "  ".join(f"[{p}]" for p in parts)

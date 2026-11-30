@@ -14,6 +14,7 @@ from windows_mcp.tree.outline import (
     NodeRef,
     NodeRegistry,
     OutlineContext,
+    WORD_COUNT_TEXT_LIMIT,
     clip_text,
     is_trivial_child,
     parse_node_id,
@@ -700,6 +701,16 @@ class Tree:
                                 if not is_password:
                                     try:
                                         text_pattern = node.GetPattern(PatternId.TextPattern)
+                                        if text_pattern is not None and outline is not None and isinstance(node, DocumentControl):
+                                            # A document stays one line in the outline; say how much text
+                                            # it holds instead of splitting it into word nodes.
+                                            try:
+                                                sample = text_pattern.DocumentRange.GetText(WORD_COUNT_TEXT_LIMIT) or ''
+                                                count = len(sample.split())
+                                                if count:
+                                                    metadata['word_count'] = f"{count}+" if len(sample) >= WORD_COUNT_TEXT_LIMIT else count
+                                            except Exception:
+                                                pass
                                         if text_pattern is not None:
                                             selection = text_pattern.GetSelection()
                                             if selection:
@@ -1168,8 +1179,12 @@ class Tree:
         visit(holder)
         return ordered
 
-    def get_outline_state(self, target: Any, depth: int) -> TreeState:
-        """Expand one window or element to `depth` outline levels (-1 = no depth limit)."""
+    def get_outline_state(self, target: Any, depth: int, words: bool = False) -> TreeState:
+        """Expand one window or element to `depth` outline levels (-1 = no depth limit).
+
+        `words=True` also lists the visible words of the expanded element itself (a document
+        or edit) as clickable nodes; nothing else is ever split into words.
+        """
         self.dom = None
         self.dom_bounding_box = None
         self.dom_is_ia2 = False
@@ -1193,7 +1208,7 @@ class Tree:
         else:
             element, path, in_dom = window, (), False
         holder = SemanticNode(control_type='Desktop', element_type='desktop', name='Desktop', window_name='Desktop')
-        outline = OutlineContext(hwnd=hwnd, max_depth=depth)
+        outline = OutlineContext(hwnd=hwnd, max_depth=depth, root_words=bool(words))
         interactive_nodes, scrollable_nodes, dom_interactive_nodes, dom_informative_nodes = [], [], [], []
         try:
             self.tree_traversal(element, window_bounding_box, window_name, is_browser, interactive_nodes,
