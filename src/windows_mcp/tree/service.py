@@ -1332,7 +1332,48 @@ class Tree:
                 'Bring it into view and expand again.',
             )
         center = box.get_center()
+        self._check_point_reaches(target, hwnd, center.x, center.y)
         return center.x, center.y
+
+    @staticmethod
+    def _check_point_reaches(target: Any, hwnd: int, x: int, y: int) -> None:
+        """Refuse a label whose point is covered by another window.
+
+        Outline ids address background windows too, so a click on an element of a window that
+        sits behind another one would land in the window in front. Wind's own overlays and
+        popups owned by the target window (menus, dropdowns) do not count as covering.
+        """
+        try:
+            hit = win32gui.WindowFromPoint((x, y))
+            root = win32gui.GetAncestor(hit, 2) if hit else 0  # GA_ROOT
+        except Exception:
+            return
+        if not root or root == hwnd:
+            return
+        try:
+            if win32process.GetWindowThreadProcessId(root)[1] == os.getpid():
+                return
+        except Exception:
+            pass
+        owner = root
+        for _ in range(8):
+            try:
+                owner = win32gui.GetWindow(owner, 4)  # GW_OWNER
+            except Exception:
+                break
+            if not owner:
+                break
+            if owner == hwnd:
+                return
+        try:
+            title = win32gui.GetWindowText(root)
+        except Exception:
+            title = ''
+        raise NodeLookupError(
+            'NODE_COVERED',
+            f'{target} at ({x},{y}) is covered by window {root} "{title}". Bring window {hwnd} to the '
+            'front first (App mode="switch"), then use the label again.',
+        )
 
     def app_name_correction(self,window_name:str)->str:
         match window_name:

@@ -94,6 +94,8 @@ def ui(monkeypatch):
     monkeypatch.setattr("windows_mcp.tree.service.win32gui.IsWindow", lambda hwnd: hwnd == 7000)
     monkeypatch.setattr("windows_mcp.tree.service.ControlFromHandle", lambda hwnd: window)
     monkeypatch.setattr("windows_mcp.tree.service._excluded_process_names", lambda env=None: set())
+    monkeypatch.setattr("windows_mcp.tree.service.win32gui.WindowFromPoint", lambda point: 7000)
+    monkeypatch.setattr("windows_mcp.tree.service.win32gui.GetAncestor", lambda hwnd, flag: hwnd)
     window.BoundingRectangle = Rect(0, 0, 400, 400)
     window.Name = "App"
     return {"window": window, "toolbar": toolbar, "wrapper": wrapper, "list": list_pane,
@@ -238,6 +240,27 @@ class TestOutlineExpansion:
         node_id = btn.metadata["node_id"]
         ui["buttons"][0].CachedBoundingRectangle = Rect(100, 100, 120, 110)
         assert tree_instance.resolve_node_center(node_id) == (110, 105)
+        assert tree_instance.resolve_node_center("7000") == (200, 200)
+
+    def test_covered_point_is_refused_but_own_overlays_and_owned_popups_are_not(
+        self, tree_instance, ui, monkeypatch
+    ):
+        import os
+
+        monkeypatch.setattr("windows_mcp.tree.service.win32gui.WindowFromPoint", lambda point: 5555)
+        monkeypatch.setattr("windows_mcp.tree.service.win32gui.GetWindowText", lambda hwnd: "Claude")
+        owners = {5555: 0}
+        monkeypatch.setattr("windows_mcp.tree.service.win32gui.GetWindow", lambda hwnd, cmd: owners.get(hwnd, 0))
+        pids = {5555: 1234}
+        monkeypatch.setattr("windows_mcp.tree.service.win32process.GetWindowThreadProcessId",
+                            lambda hwnd: (0, pids[hwnd]))
+        with pytest.raises(NodeLookupError) as info:
+            tree_instance.resolve_node_center("7000")
+        assert info.value.code == "NODE_COVERED" and "App" in str(info.value)
+        owners[5555] = 7000  # a menu owned by the target window
+        assert tree_instance.resolve_node_center("7000") == (200, 200)
+        owners[5555] = 0
+        pids[5555] = os.getpid()  # Wind's own frame
         assert tree_instance.resolve_node_center("7000") == (200, 200)
 
     def test_gone_window_and_unknown_ids(self, tree_instance, ui):
