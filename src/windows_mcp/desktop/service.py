@@ -13,6 +13,7 @@ from windows_mcp.desktop.views import DesktopState, Window, Browser, Status, Siz
 from windows_mcp.tree.views import BoundingBox, TreeElementNode, TreeState, SemanticNode
 from PIL import ImageFont, ImageDraw, Image
 from windows_mcp.tree.service import Tree
+from windows_mcp.tree.outline import DEFAULT_EXPAND_DEPTH
 from windows_mcp.desktop import screenshot as screenshot_capture
 from windows_mcp.desktop.control import get_controller
 from windows_mcp.desktop import flash_overlay
@@ -96,7 +97,22 @@ class Desktop:
         display_indices: list[int] | None = None,
         region: list[int] | tuple[int, ...] | None = None,
         max_image_size: Size | None = None,
+        tree_mode: Literal["full", "top", "outline"] = "full",
+        node: str | int | None = None,
+        depth: int | None = None,
     ) -> DesktopState:
+        """Capture the desktop.
+
+        tree_mode selects the UI tree: "full" walks the active window and the shell windows
+        against one element budget (the original behaviour, still used by WaitFor and Scrape);
+        "top" lists top-level windows only, each with the number of children it hides;
+        "outline" expands one window or element (`node`) to `depth` levels (-1 = unlimited)
+        with its own element budget.
+        """
+        if tree_mode not in ("full", "top", "outline"):
+            raise ValueError(f"Unknown tree_mode {tree_mode!r}")
+        if tree_mode == "outline" and node is None:
+            raise ValueError("tree_mode='outline' requires a node id")
         use_annotation = use_annotation is True or (
             isinstance(use_annotation, str) and use_annotation.lower() == "true"
         )
@@ -188,9 +204,22 @@ class Desktop:
                     for window in windows
                     if self._filter_window_to_region(window, screenshot_region) is not None
                 )
-            tree_state = self.tree.get_state(
-                tree_active_window_handle, list(other_windows_handles), use_dom=use_dom
-            )
+            if tree_mode == "top":
+                app_windows = [(active_window, True)] if active_window is not None else []
+                app_windows += [
+                    (window, False)
+                    for window in sorted(windows, key=lambda window: (window.name or "").casefold())
+                ]
+                shell_handles = sorted(set(controls_handles - windows_handles) - {active_window_handle})
+                tree_state = self.tree.get_top_level_state(app_windows, shell_handles)
+            elif tree_mode == "outline":
+                tree_state = self.tree.get_outline_state(
+                    node, DEFAULT_EXPAND_DEPTH if depth is None else depth
+                )
+            else:
+                tree_state = self.tree.get_state(
+                    tree_active_window_handle, list(other_windows_handles), use_dom=use_dom
+                )
         else:
             root_box = screenshot_region or self.tree.screen_box
             tree_state = TreeState(
@@ -228,6 +257,9 @@ class Desktop:
                 nodes = tree_state.interactive_nodes
                 screenshot = self.get_annotated_screenshot(
                     nodes=nodes,
+                    labels=[node.metadata.get("node_id") for node in nodes]
+                    if tree_state.mode == "outline"
+                    else None,
                     cursor_pos=cursor_position,
                     grid_lines=grid_lines,
                     capture_rect=capture_rect,
@@ -660,7 +692,30 @@ class Desktop:
         except Exception as e:
             logger.exception(f"Failed to bring window to top: {e}")
 
-    def get_coordinates_from_label(self, label: int) -> tuple[int, int]:
+    @staticmethod
+    def _label_as_index(label: int | str) -> int | None:
+        """Return the legacy list index a label stands for, or None for an outline node id.
+
+        Integers index the last Snapshot's element list as before. Strings are outline node
+        ids ("<hwnd>" or "<hwnd>.<n>"), except a short all-digit string, which some clients
+        send for an integer (real HWNDs are never below 0x10000).
+        """
+        if isinstance(label, bool):
+            raise IndexError(f"Label {label} out of range")
+        if isinstance(label, int):
+            return label
+        text = str(label).strip()
+        if text.isdigit() and int(text) < 0x10000:
+            return int(text)
+        return None
+
+    def get_coordinates_from_label(self, label: int | str) -> tuple[int, int]:
+        index = self._label_as_index(label)
+        if index is None:
+            return self.tree.resolve_node_center(label)
+        label = index
+        if self.desktop_state is None:
+            raise ValueError("Desktop state is empty. Please call Snapshot first.")
         tree_state = self.desktop_state.tree_state
         if label < 0:
             raise IndexError(f"Label {label} out of range")
@@ -674,15 +729,21 @@ class Desktop:
                 raise IndexError(f"Label {label} out of range")
         return element_node.center.x, element_node.center.y
 
-    def get_coordinates_from_labels(self, labels: list[int]) -> list[tuple[int, int]]:
+    def get_coordinates_from_labels(self, labels: list[int | str]) -> list[tuple[int, int]]:
         """Resolve multiple UI element labels to screen coordinates in bulk."""
-        tree_state = self.desktop_state.tree_state
-        interactive_nodes = tree_state.interactive_nodes
-        scrollable_nodes = tree_state.scrollable_nodes
+        indexes = [self._label_as_index(label) for label in labels]
+        if any(index is not None for index in indexes) and self.desktop_state is None:
+            raise ValueError("Desktop state is empty. Please call Snapshot first.")
+        tree_state = self.desktop_state.tree_state if self.desktop_state is not None else None
+        interactive_nodes = tree_state.interactive_nodes if tree_state is not None else []
+        scrollable_nodes = tree_state.scrollable_nodes if tree_state is not None else []
         interactive_len = len(interactive_nodes)
 
         results = []
-        for label in labels:
+        for raw_label, label in zip(labels, indexes):
+            if label is None:
+                results.append(self.tree.resolve_node_center(raw_label))
+                continue
             if label < 0:
                 raise IndexError(f"Label {label} out of range")
             if label < interactive_len:
@@ -1376,6 +1437,7 @@ class Desktop:
         cursor_pos: tuple[int, int] | None = None,
         grid_lines: tuple[int, int] | None = None,
         capture_rect: uia.Rect | None = None,
+        labels: list[str | None] | None = None,
     ) -> Image.Image:
         screenshot = self.get_screenshot(capture_rect=capture_rect)
         annotated_screenshot = screenshot.copy()
@@ -1453,7 +1515,8 @@ class Desktop:
         # Draw annotations sequentially: PIL ImageDraw is not thread-safe and
         # drawing is GIL-bound, so parallel execution adds risk without speed.
         for i, node in enumerate(nodes):
-            draw_annotation(i, node)
+            label = labels[i] if labels is not None and i < len(labels) and labels[i] else i
+            draw_annotation(label, node)
 
         # Draw cursor highlight if pos provided
         if cursor_pos:
@@ -1595,6 +1658,10 @@ class Desktop:
             center=clipped_box.get_center() if clipped_box is not None else node.center,
             bounding_box=clipped_box,
             metadata=dict(node.metadata),
+            node_id=node.node_id,
+            collapsed=node.collapsed,
+            path=node.path,
+            runtime_id=node.runtime_id,
         )
         filtered_node.children = filtered_children
         return filtered_node
@@ -1642,4 +1709,5 @@ class Desktop:
             semantic_tree_root=filtered_semantic_root,
             truncated=tree_state.truncated,
             element_limit=tree_state.element_limit,
+            mode=tree_state.mode,
         )

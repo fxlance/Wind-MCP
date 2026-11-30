@@ -22,9 +22,9 @@ WaitForCondition = Literal[
 ]
 
 
-def _resolve_label(desktop: Any, label: int) -> list[int]:
-    """Resolve a UI element label to screen coordinates."""
-    if desktop.desktop_state is None:
+def _resolve_label(desktop: Any, label: int | str) -> list[int]:
+    """Resolve a UI element label (list index or outline node id) to screen coordinates."""
+    if isinstance(label, int) and desktop.desktop_state is None:
         raise ValueError("Desktop state is empty. Please call Snapshot first.")
     try:
         return list(desktop.get_coordinates_from_label(label))
@@ -221,7 +221,8 @@ def register(
     @mcp.tool(
         name="Click",
         description=(
-            "Performs mouse clicks at specified coordinates [x, y] or passing a UI element's label/id. "
+            "Performs mouse clicks at specified coordinates [x, y] or passing a UI element's label/id "
+            "(an element id from Snapshot such as \"658220.12\" is re-read from the live UI). "
             "Supports button types: 'left' for selection/activation, 'right' for context menus, 'middle'. "
             "Supports clicks: 0=hover only (no click), 1=single click (select/focus), 2=double click (open/activate). "
             "Provide either loc or label."
@@ -237,7 +238,7 @@ def register(
     @with_analytics(get_analytics(), "Click-Tool", run_sync_in_thread=False)
     def click_tool(
         loc: list[int] | str | None = None,
-        label: int | None = None,
+        label: int | str | None = None,
         button: Literal["left", "right", "middle"] = "left",
         clicks: int = 1,
         ctx: Context = None,
@@ -270,7 +271,7 @@ def register(
     def type_tool(
         text: str,
         loc: list[int] | str | None = None,
-        label: int | None = None,
+        label: int | str | None = None,
         clear: bool | str = False,
         caret_position: Literal["start", "idle", "end"] = "idle",
         press_enter: bool | str = False,
@@ -310,7 +311,7 @@ def register(
     @with_analytics(get_analytics(), "Scroll-Tool", run_sync_in_thread=False)
     def scroll_tool(
         loc: list[int] | str | None = None,
-        label: int | None = None,
+        label: int | str | None = None,
         type: Literal["horizontal", "vertical"] = "vertical",
         direction: Literal["up", "down", "left", "right"] = "down",
         wheel_times: int = 1,
@@ -353,7 +354,7 @@ def register(
     @with_analytics(get_analytics(), "Move-Tool", run_sync_in_thread=False)
     def move_tool(
         loc: list[int] | str | None = None,
-        label: int | None = None,
+        label: int | str | None = None,
         drag: bool | str = False,
         from_loc: list[int] | str | None = None,
         duration: float | int | str | None = None,

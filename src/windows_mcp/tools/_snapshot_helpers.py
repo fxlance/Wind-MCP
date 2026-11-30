@@ -49,6 +49,28 @@ def _as_region(value: list | str | None) -> list | None:
     return json.loads(value)
 
 
+def resolve_tree_mode(
+    node: str | int | None, depth: int | str | None, use_dom: bool
+) -> tuple[str, int | None]:
+    """Pick the Snapshot tree mode from its arguments.
+
+    node given -> "outline" (expand that node, depth 2 by default, -1 = unlimited);
+    depth=-1 or use_dom=True without node -> "full" (the original whole-desktop tree);
+    otherwise -> "top" (top-level windows only).
+    """
+    if isinstance(depth, str):
+        depth = int(depth.strip()) if depth.strip() else None
+    if depth is not None and depth < -1:
+        raise ValueError("depth must be -1 (no limit) or a non-negative integer")
+    if isinstance(node, str) and not node.strip():
+        node = None
+    if node is not None:
+        return "outline", depth
+    if depth == -1 or use_dom:
+        return "full", None
+    return "top", None
+
+
 def capture_desktop_state(
     desktop: Desktop,
     *,
@@ -61,6 +83,9 @@ def capture_desktop_state(
     display: list[int] | None,
     region: list[int] | None,
     tool_name: str,
+    tree_mode: str = "full",
+    node: str | int | None = None,
+    depth: int | None = None,
 ):
     profile_enabled = _snapshot_profile_enabled()
     profile_started_at = time.perf_counter()
@@ -89,6 +114,9 @@ def capture_desktop_state(
         display_indices=display_indices,
         region=region,
         max_image_size=Size(width=MAX_IMAGE_WIDTH, height=MAX_IMAGE_HEIGHT),
+        tree_mode=tree_mode,
+        node=node,
+        depth=depth,
     )
     if profile_enabled:
         desktop_state_ms = (time.perf_counter() - stage_started_at) * 1000

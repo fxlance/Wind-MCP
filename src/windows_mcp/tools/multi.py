@@ -29,7 +29,7 @@ def register(mcp, *, get_desktop, get_analytics):
     @with_analytics(get_analytics(), "Multi-Select-Tool", run_sync_in_thread=False)
     def multi_select_tool(
         locs: list[list[int]] | str | None = None,
-        labels: list[int] | str | None = None,
+        labels: list[int | str] | str | None = None,
         press_ctrl: bool | str = True,
         ctx: Context = None,
     ) -> str:
@@ -40,8 +40,6 @@ def register(mcp, *, get_desktop, get_analytics):
             raise ValueError("Either locs or labels must be provided.")
         locs = locs or []
         if labels is not None:
-            if desktop.desktop_state is None:
-                raise ValueError("Desktop state is empty. Please call Snapshot first.")
             try:
                 resolved_locs = desktop.get_coordinates_from_labels(labels)
                 locs.extend([list(loc) for loc in resolved_locs])
@@ -88,7 +86,12 @@ def register(mcp, *, get_desktop, get_analytics):
                 if len(item) != 2:
                     raise ValueError(f"Each label item must be [label, text]. Invalid: {item}")
                 try:
-                    processed_labels.append((int(item[0]), item[1]))
+                    label_id = item[0]
+                    if isinstance(label_id, bool) or not isinstance(label_id, (int, str)):
+                        raise TypeError(label_id)
+                    if isinstance(label_id, str) and "." not in label_id:
+                        label_id = int(label_id) if int(label_id) < 0x10000 else label_id.strip()
+                    processed_labels.append((label_id, item[1]))
                 except (ValueError, TypeError):
                     raise ValueError(f"Invalid label id in item: {item}")
 

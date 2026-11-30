@@ -118,6 +118,11 @@ class SemanticNode:
     bounding_box: Optional["BoundingBox"] = None
     metadata: dict[str, Any] = field(default_factory=dict)
     children: list["SemanticNode"] = field(default_factory=list)
+    # Outline (expandable) view only — see tree/outline.py.
+    node_id: Optional[str] = None
+    collapsed: int = 0
+    path: Optional[tuple[int, ...]] = None
+    runtime_id: Optional[tuple[int, ...]] = None
 
     def add_child(self, child: "SemanticNode") -> None:
         self.children.append(child)
@@ -154,6 +159,102 @@ def _render_semantic_node(node: SemanticNode, lines: list[str], prefix: str, is_
         _render_semantic_node(child, lines, new_prefix, i == len(node.children) - 1)
 
 
+_OUTLINE_TOP_HINT = (
+    "Top level only. Expand one entry with Snapshot(node=\"<id>\") (depth=2 by default); "
+    "[+N] = N children not shown yet. Snapshot(depth=-1) gives the old full tree."
+)
+
+
+def _outline_truncation_note(element_limit: int) -> str:
+    return (
+        f"... [truncated: this expansion reached the {element_limit}-element limit — expand a "
+        "deeper node with Snapshot(node=\"<id>\"), lower depth, or pass region.]"
+    )
+
+
+def _one_line(text: str) -> str:
+    return " ".join((text or "").split())
+
+
+def _format_outline_node(node: SemanticNode) -> str:
+    node = _single_line_view(node)
+    ctrl = node.control_type.lower()
+    ident = f"[{node.node_id}] " if node.node_id else ""
+    more = f"  [+{node.collapsed}]" if node.collapsed else ""
+    if node.element_type == "window":
+        parts = [f'{ident}window "{node.name}"']
+        status = node.metadata.get("status")
+        if status:
+            parts.append(str(status).lower())
+        if node.bounding_box is not None:
+            parts.append(node.bounding_box.xyxy_to_string())
+        if node.metadata.get("active"):
+            parts.append("[active]")
+        if node.metadata.get("excluded"):
+            parts.append("[excluded from traversal]")
+        return "  ".join(parts) + more
+    coords = f"{node.center.to_string()} " if node.center else ""
+    if node.element_type == "structural":
+        return f'{ident}{coords}{ctrl} "{node.name}"{more}'
+    if node.element_type in ("interactive", "scrollable"):
+        action = _action_for(ctrl)
+        meta = (
+            _node_meta_str(node.metadata)
+            if node.element_type == "interactive"
+            else _scroll_meta_str(node.metadata)
+        )
+        return f'{ident}{coords}{ctrl} "{node.name}"  [action: {action}]{meta}{more}'
+    return f'{ident}{coords}{ctrl} "{node.name}"{more}'
+
+
+def _single_line_view(node: SemanticNode) -> SemanticNode:
+    """A shallow copy whose name and string metadata fit on one output line."""
+    metadata = {
+        key: _one_line(value) if isinstance(value, str) else value
+        for key, value in node.metadata.items()
+    }
+    return SemanticNode(
+        control_type=node.control_type, element_type=node.element_type, name=_one_line(node.name),
+        window_name=node.window_name, center=node.center, bounding_box=node.bounding_box,
+        metadata=metadata, node_id=node.node_id, collapsed=node.collapsed,
+    )
+
+
+def prune_empty_outline(node: SemanticNode, is_root: bool = True) -> bool:
+    """Drop structural outline nodes that ended up with nothing in or under them."""
+    node.children = [child for child in node.children if prune_empty_outline(child, False)]
+    if is_root or node.element_type != "structural":
+        return True
+    return bool(node.children) or node.collapsed > 0
+
+
+def _render_outline_children(node: SemanticNode, lines: list[str], prefix: str) -> None:
+    for i, child in enumerate(node.children):
+        is_last = i == len(node.children) - 1
+        connector = "└── " if is_last else "├── "
+        lines.append(f"{prefix}{connector}{_format_outline_node(child)}")
+        if child.children:
+            _render_outline_children(child, lines, prefix + ("    " if is_last else "│   "))
+
+
+def render_outline(root: SemanticNode | None, mode: str) -> str:
+    """Render the top-level or expanded outline with node ids and [+N] markers."""
+    if root is None:
+        return "No elements"
+    lines: list[str] = []
+    if mode == "top":
+        lines.append(_OUTLINE_TOP_HINT)
+        lines.append("desktop")
+        _render_outline_children(root, lines, "")
+        return "\n".join(lines)
+    if not root.children:
+        return "No elements"
+    for top in root.children:
+        lines.append(_format_outline_node(top))
+        _render_outline_children(top, lines, "")
+    return "\n".join(lines)
+
+
 def _prune_structural(node: SemanticNode) -> bool:
     """Remove structural nodes that ended up with no children. Returns True = keep."""
     node.children = [c for c in node.children if _prune_structural(c)]
@@ -181,8 +282,15 @@ class TreeState:
     semantic_tree_root: "SemanticNode | None" = None
     truncated: bool = False
     element_limit: int = 0
+    # "full" — legacy whole-desktop tree; "top" — windows only; "outline" — one expansion.
+    mode: str = "full"
 
     def semantic_tree_to_string(self) -> str:
+        if self.mode in ("top", "outline"):
+            text = render_outline(self.semantic_tree_root, self.mode)
+            if self.truncated:
+                text += "\n\n" + _outline_truncation_note(self.element_limit)
+            return text
         if not self.semantic_tree_root:
             return "No elements"
         lines: list[str] = []

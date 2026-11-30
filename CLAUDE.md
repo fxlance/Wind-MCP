@@ -64,6 +64,7 @@ The codebase follows a layered service architecture under `src/windows_mcp/`:
 - Mouse/keyboard input uses UIA (same coordinate space as BoundingRectangle; no DPI mismatch)
 - Screenshot is the preferred fast visual-context tool; Snapshot is the heavier path for UI element ids and DOM extraction
 - Browser detection (Chrome, Edge, Firefox) triggers special DOM extraction mode in Snapshot
+- Snapshot's UI tree is expandable (`tree/outline.py`): without `node` it lists top-level windows (id = HWND, `[+N]` hidden children); `node="<id>"` + `depth` (default 2) expands one subtree with its own element budget; element ids `"<hwnd>.<n>"` come from a per-process registry (child path + RuntimeId) and are re-resolved and verified on every use (`NODE_GONE` / `UNKNOWN_NODE`). `depth=-1` without `node` keeps the legacy full tree. Click/Type/Scroll/Move/MultiSelect/MultiEdit accept these ids as `label`.
 - Fuzzy string matching (`thefuzz`) is used for element name matching
 - UI element fetching has retry logic (`THREAD_MAX_RETRIES=3` in tree service)
 - The server supports stdio, SSE, and streamable HTTP transports
@@ -74,7 +75,7 @@ The codebase follows a layered service architecture under `src/windows_mcp/`:
 |---|---|---|
 | `WINDOWS_MCP_SCREENSHOT_SCALE` | `1.0` | Scale factor for screenshots (range `0.1`–`1.0`). Lower on 1440p/4K to stay under Claude Desktop's 1 MB limit. Resolved in `tools/_snapshot_helpers.py`. |
 | `WINDOWS_MCP_SCREENSHOT_BACKEND` | `auto` | Screenshot backend: `auto`, `dxcam`, `mss`, `pillow`. Resolved in `desktop/screenshot.py`. |
-| `WINDOWS_MCP_MAX_TREE_ELEMENTS` | `500` | Max UI elements a single Snapshot/WaitFor tree capture may collect before it stops descending and returns a truncated tree (with a note in the output). Bounds both traversal time and response size on huge flat lists/grids (e.g. an unfiltered inventory view with thousands of rows). Resolved in `tree/budget.py`. |
+| `WINDOWS_MCP_MAX_TREE_ELEMENTS` | `500` | Max UI elements one tree capture may collect before it stops descending and returns a truncated tree (with a note in the output). Applies to each Snapshot expansion (`node=`) separately, and to the whole legacy full tree (`depth=-1`, WaitFor, Scrape). Resolved in `tree/budget.py`. |
 | `WINDOWS_MCP_PROFILE_SNAPSHOT` | _(off)_ | Set to `1`/`true`/`yes`/`on` to log per-stage timing for Screenshot/Snapshot. Checked in `tools/_snapshot_helpers.py` and `desktop/service.py`. |
 | `ANONYMIZED_TELEMETRY` | `true` | Set to `false` to disable PostHog telemetry. Checked in `__main__.py` and `infrastructure/analytics.py`. |
 | `POSTHOG_API_KEY` | Project default | Override the PostHog project write key used for anonymous telemetry. Set to an empty string to skip PostHog client initialization. Checked in `infrastructure/analytics.py`. |

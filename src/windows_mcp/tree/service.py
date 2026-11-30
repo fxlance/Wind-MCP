@@ -1,13 +1,24 @@
 from __future__ import annotations
 from windows_mcp.uia import Control, ComboBoxControl, DocumentControl, CheckBoxControl, EditControl, ButtonControl, SliderControl, ScrollPattern, WindowControl, ImageControl, Rect, ExpandCollapseState, ToggleState, PatternId, PropertyId, AccessibleRoleNames, TreeScope, ControlFromHandle, UIADeadElementError, from_com_error, TextPatternRangeEndpoint
 from windows_mcp.tree.config import INTERACTIVE_CONTROL_TYPE_NAMES, DOCUMENT_CONTROL_TYPE_NAMES, INFORMATIVE_CONTROL_TYPE_NAMES, DEFAULT_ACTIONS, INTERACTIVE_ROLES, THREAD_MAX_RETRIES, STRUCTURAL_CONTROL_TYPE_NAMES
-from windows_mcp.tree.views import TreeElementNode, ScrollElementNode, TextElementNode, Center, BoundingBox, TreeState, SemanticNode, _prune_structural, _reverse_children_order
+from windows_mcp.tree.views import TreeElementNode, ScrollElementNode, TextElementNode, Center, BoundingBox, TreeState, SemanticNode, _prune_structural, _reverse_children_order, prune_empty_outline
 from windows_mcp.tree.cache_utils import (
     CacheRequestFactory,
     CachedControlHelper,
     is_uia_dead_element_error,
 )
 from windows_mcp.tree.budget import TreeElementBudget, resolve_max_tree_elements
+from windows_mcp.tree.outline import (
+    OUTLINE_CONTAINER_TYPE_NAMES,
+    NodeLookupError,
+    NodeRef,
+    NodeRegistry,
+    OutlineContext,
+    clip_text,
+    is_trivial_child,
+    parse_node_id,
+    visible_text,
+)
 from windows_mcp.tree.utils import random_point_within_bounding_box
 from windows_mcp.tree import ia2 as ia2_traversal
 from typing import TYPE_CHECKING,Optional,Any
@@ -17,6 +28,7 @@ from psutil import Process
 import logging
 import weakref
 import win32process
+import win32gui
 import os
 
 logger = logging.getLogger(__name__)
@@ -108,6 +120,7 @@ class Tree:
         self.screen_box=desktop.get_screen_box()
         self.tree_state=None
         self.element_budget=TreeElementBudget(resolve_max_tree_elements())
+        self.node_registry=NodeRegistry()
 
 
     def get_state(self,active_window_handle:int|None,other_windows_handles:list[int],use_dom:bool=False)->TreeState:
@@ -449,7 +462,8 @@ class Tree:
                     is_dom:bool=False, is_dialog:bool=False,
                     element_cache_req:Optional[Any]=None, children_cache_req:Optional[Any]=None,
                     current_semantic_node:'Optional[SemanticNode]'=None,
-                    ancestor_runtime_ids:Optional[frozenset[tuple[int, ...]]]=None):
+                    ancestor_runtime_ids:Optional[frozenset[tuple[int, ...]]]=None,
+                    outline:Optional[OutlineContext]=None, path:tuple[int, ...]=(), sem_depth:int=0):
         try:
             # Build cached control if caching is enabled
             if not hasattr(node, '_is_cached') and element_cache_req:
@@ -480,6 +494,14 @@ class Tree:
                     return
                 ancestor_runtime_ids = (ancestor_runtime_ids or frozenset()) | {runtime_id}
 
+            # Outline (expandable) view: `created` is the one outline node this element
+            # becomes; it then parents the element's own subtree. The first element of an
+            # expansion always becomes a node so the expansion has a root to hang under.
+            created: Optional[SemanticNode] = None
+            is_outline_root = outline is not None and outline.pending_root
+            if is_outline_root:
+                outline.pending_root = False
+
             # Scrollable check
             if scrollable_nodes is not None:
                 if (control_type_name not in (INTERACTIVE_CONTROL_TYPE_NAMES|INFORMATIVE_CONTROL_TYPE_NAMES)) and not is_offscreen:
@@ -487,8 +509,13 @@ class Tree:
                         scroll_pattern:ScrollPattern=node.GetCachedPattern(PatternId.ScrollPattern, True)
                         if scroll_pattern and scroll_pattern.VerticallyScrollable:
                             box = node.CachedBoundingRectangle
-                            x,y=random_point_within_bounding_box(node=node,scale_factor=0.8)
-                            center = Center(x=x,y=y)
+                            if outline is not None:
+                                # Outline ids are re-resolved to the geometric center; keep the
+                                # printed point stable across expansions as well.
+                                center = self.iou_bounding_box(window_bounding_box, box).get_center()
+                            else:
+                                x,y=random_point_within_bounding_box(node=node,scale_factor=0.8)
+                                center = Center(x=x,y=y)
                             name = node.CachedName
                             automation_id = node.CachedAutomationId
                             localized_control_type = node.CachedLocalizedControlType
@@ -516,8 +543,8 @@ class Tree:
                                 'window_name':window_name,
                                 'metadata':metadata
                             }))
-                            if current_semantic_node is not None and not is_dom:
-                                current_semantic_node.add_child(SemanticNode(
+                            if current_semantic_node is not None and (not is_dom or outline is not None):
+                                scroll_semantic = SemanticNode(
                                     control_type=localized_control_type.title(),
                                     element_type='scrollable',
                                     name=sem_scroll_name,
@@ -528,8 +555,11 @@ class Tree:
                                         width=box.width(), height=box.height()
                                     ),
                                     metadata=dict(metadata),
-                                ))
+                                )
+                                current_semantic_node.add_child(scroll_semantic)
                                 semantic_added = True
+                                if outline is not None:
+                                    created = scroll_semantic
                     except Exception:
                         pass
 
@@ -654,7 +684,9 @@ class Tree:
                                 try:
                                     value = node.GetCachedPropertyValue(PropertyId.LegacyIAccessibleValueProperty)
                                     metadata['value']=value.strip() if value else '(empty)'
-                                    if not is_password and not is_dom:
+                                    # Word boxes split a whole transcript into hundreds of nodes, so the
+                                    # outline view only collects them for the element being expanded.
+                                    if not is_password and not is_dom and (outline is None or (is_outline_root and outline.root_words)):
                                         words=node.GetAllWordBoundingBoxes()
                                         for word,boxes in words:
                                             for box in boxes:
@@ -761,8 +793,22 @@ class Tree:
                                     'metadata':metadata
                                 })
                                 self.element_budget.try_consume()
+                                dom_count_before = len(dom_interactive_nodes)
                                 dom_interactive_nodes.append(tree_node)
                                 self._dom_correction(node, dom_interactive_nodes, window_name)
+                                if (outline is not None and current_semantic_node is not None and created is None
+                                        and len(dom_interactive_nodes) == dom_count_before + 1):
+                                    kept = dom_interactive_nodes[-1]
+                                    created = SemanticNode(
+                                        control_type=kept.control_type,
+                                        element_type='interactive',
+                                        name=kept.name,
+                                        window_name=kept.window_name,
+                                        center=kept.center,
+                                        bounding_box=kept.bounding_box,
+                                        metadata=dict(kept.metadata),
+                                    )
+                                    current_semantic_node.add_child(created)
                                 self._append_word_nodes(word_elements, self.dom_bounding_box, window_name, dom_interactive_nodes)
                             else:
                                 bounding_box=self.iou_bounding_box(window_bounding_box,element_bounding_box)
@@ -778,8 +824,8 @@ class Tree:
                                     })
                                     self.element_budget.try_consume()
                                     interactive_nodes.append(tree_node)
-                                    if current_semantic_node is not None:
-                                        current_semantic_node.add_child(SemanticNode(
+                                    if current_semantic_node is not None and (outline is None or created is None):
+                                        interactive_semantic = SemanticNode(
                                             control_type=tree_node.control_type,
                                             element_type='interactive',
                                             name=tree_node.name,
@@ -787,9 +833,13 @@ class Tree:
                                             center=tree_node.center,
                                             bounding_box=tree_node.bounding_box,
                                             metadata=dict(tree_node.metadata),
-                                        ))
+                                        )
+                                        current_semantic_node.add_child(interactive_semantic)
                                         semantic_added = True
-                                self._append_word_nodes(word_elements, window_bounding_box, window_name, interactive_nodes, current_semantic_node)
+                                        if outline is not None:
+                                            created = interactive_semantic
+                                self._append_word_nodes(word_elements, window_bounding_box, window_name, interactive_nodes,
+                                                        (created or current_semantic_node) if outline is not None else current_semantic_node)
 
                     # Informative Check
                     if dom_informative_nodes is not None:
@@ -819,10 +869,39 @@ class Tree:
                                  dom_informative_nodes.append(TextElementNode(
                                      text=name.strip(),
                                  ))
+                             if outline is not None and current_semantic_node is not None and created is None:
+                                 text_name = node.CachedName or ''
+                                 # Unnamed status regions (aria role=status) are containers, not text.
+                                 if visible_text(text_name) and not is_trivial_child(control_type_name, text_name, current_semantic_node.name):
+                                     if not (is_browser and is_dom):
+                                         self.element_budget.try_consume()
+                                     text_box = self.iou_bounding_box(window_bounding_box, element_bounding_box)
+                                     created = SemanticNode(
+                                         control_type='Text',
+                                         element_type='informative',
+                                         name=clip_text(text_name),
+                                         window_name=window_name,
+                                         center=text_box.get_center() if text_box.width > 0 else None,
+                                         bounding_box=text_box if text_box.width > 0 else None,
+                                     )
+                                     current_semantic_node.add_child(created)
 
             # Semantic tree: promote named structural containers to tree nodes
             semantic_parent = current_semantic_node
-            if (current_semantic_node is not None and not is_dom and not is_offscreen
+            if outline is not None:
+                if created is None and current_semantic_node is not None:
+                    created = self._outline_container_node(
+                        node, control_type_name, element_bounding_box, window_bounding_box,
+                        window_name, is_offscreen, is_outline_root, path,
+                    )
+                    if created is not None:
+                        self.element_budget.try_consume()
+                        current_semantic_node.add_child(created)
+                if created is not None:
+                    created.path = path
+                    created.runtime_id = runtime_id
+                    semantic_parent = created
+            elif (current_semantic_node is not None and not is_dom and not is_offscreen
                     and not semantic_added and control_type_name in STRUCTURAL_CONTROL_TYPE_NAMES):
                 try:
                     struct_name = node.CachedName.strip()
@@ -841,8 +920,21 @@ class Tree:
             # Phase 3: Cached Children Retrieval
             children = CachedControlHelper.get_cached_children(node, children_cache_req)
 
-            # Recursively traverse the tree the right to left for normal apps and for DOM traverse from left to right
-            for child in (children if is_dom else reversed(children)):
+            child_depth = sem_depth
+            if outline is not None:
+                if created is not None:
+                    child_depth = sem_depth + 1
+                    if outline.max_depth >= 0 and child_depth >= outline.max_depth:
+                        # Depth boundary: report how much is hidden instead of walking it.
+                        created.collapsed = self._count_outline_children(children, created.name)
+                        return
+                order = range(len(children))
+            else:
+                # Recursively traverse the tree the right to left for normal apps and for DOM traverse from left to right
+                order = range(len(children)) if is_dom else reversed(range(len(children)))
+            for child_index in order:
+                child = children[child_index]
+                child_path = path + (child_index,)
                 if self.element_budget.exhausted:
                     # Stop descending once the element budget is spent — this is what
                     # bounds traversal time on huge flat lists/grids (thousands of rows),
@@ -857,10 +949,10 @@ class Tree:
                         height=bounding_box.height())
                         self.dom=child
                         # enter DOM subtree
-                        self.tree_traversal(child, window_bounding_box, window_name, is_browser, interactive_nodes, scrollable_nodes, dom_interactive_nodes, dom_informative_nodes, is_dom=True, is_dialog=is_dialog, element_cache_req=element_cache_req, children_cache_req=children_cache_req, current_semantic_node=None, ancestor_runtime_ids=ancestor_runtime_ids)
+                        self.tree_traversal(child, window_bounding_box, window_name, is_browser, interactive_nodes, scrollable_nodes, dom_interactive_nodes, dom_informative_nodes, is_dom=True, is_dialog=is_dialog, element_cache_req=element_cache_req, children_cache_req=children_cache_req, current_semantic_node=semantic_parent if outline is not None else None, ancestor_runtime_ids=ancestor_runtime_ids, outline=outline, path=child_path, sem_depth=child_depth)
                     # Check if the child is a dialog
                     elif isinstance(child,WindowControl):
-                        if not child.CachedIsOffscreen:
+                        if not child.CachedIsOffscreen and outline is None:
                             if is_dom:
                                 bounding_box=child.CachedBoundingRectangle
                                 if bounding_box.width() > 0.8*self.dom_bounding_box.width:
@@ -877,10 +969,10 @@ class Tree:
                                 if is_modal:
                                     interactive_nodes.clear()
                         # enter dialog subtree
-                        self.tree_traversal(child, window_bounding_box, window_name, is_browser, interactive_nodes, scrollable_nodes, dom_interactive_nodes, dom_informative_nodes, is_dom=is_dom, is_dialog=True, element_cache_req=element_cache_req, children_cache_req=children_cache_req, current_semantic_node=semantic_parent, ancestor_runtime_ids=ancestor_runtime_ids)
+                        self.tree_traversal(child, window_bounding_box, window_name, is_browser, interactive_nodes, scrollable_nodes, dom_interactive_nodes, dom_informative_nodes, is_dom=is_dom, is_dialog=True, element_cache_req=element_cache_req, children_cache_req=children_cache_req, current_semantic_node=semantic_parent, ancestor_runtime_ids=ancestor_runtime_ids, outline=outline, path=child_path, sem_depth=child_depth)
                     else:
                         # normal non-dialog children
-                        self.tree_traversal(child, window_bounding_box, window_name, is_browser, interactive_nodes, scrollable_nodes, dom_interactive_nodes, dom_informative_nodes, is_dom=is_dom, is_dialog=is_dialog, element_cache_req=element_cache_req, children_cache_req=children_cache_req, current_semantic_node=semantic_parent, ancestor_runtime_ids=ancestor_runtime_ids)
+                        self.tree_traversal(child, window_bounding_box, window_name, is_browser, interactive_nodes, scrollable_nodes, dom_interactive_nodes, dom_informative_nodes, is_dom=is_dom, is_dialog=is_dialog, element_cache_req=element_cache_req, children_cache_req=children_cache_req, current_semantic_node=semantic_parent, ancestor_runtime_ids=ancestor_runtime_ids, outline=outline, path=child_path, sem_depth=child_depth)
                 except TypeError as e:
                     if not _is_comtypes_variant_ord_typeerror(e):
                         raise
@@ -907,6 +999,331 @@ class Tree:
                 return
             logger.error(f"Error in tree_traversal: {e}", exc_info=True)
             raise
+
+    # ------------------------------------------------------------------
+    # Outline (expandable) view — see tree/outline.py
+    # ------------------------------------------------------------------
+
+    def _outline_container_node(self, node: Control, control_type_name: str, element_bounding_box: Rect,
+                                window_bounding_box: Rect, window_name: str, is_offscreen: bool,
+                                is_outline_root: bool, path: tuple[int, ...]) -> Optional[SemanticNode]:
+        """Return the outline level an otherwise unclassified element becomes, or None.
+
+        Named containers (and dialogs) become levels; unnamed wrappers stay transparent. The
+        root of an expansion always becomes a level, whatever it is.
+        """
+        try:
+            name = (node.CachedName or '').strip()
+        except Exception:
+            name = ''
+        is_dialog = control_type_name == 'WindowControl'
+        if not is_outline_root:
+            if is_offscreen:
+                return None
+            if not (is_dialog or (control_type_name in OUTLINE_CONTAINER_TYPE_NAMES and name)):
+                return None
+        try:
+            localized = (node.CachedLocalizedControlType or '').strip()
+        except Exception:
+            localized = ''
+        box = self.iou_bounding_box(window_bounding_box, element_bounding_box)
+        if is_outline_root and is_dialog and not path:
+            return SemanticNode(
+                control_type='Window', element_type='window', name=window_name, window_name=window_name,
+                bounding_box=BoundingBox.from_bounding_rectangle(window_bounding_box),
+            )
+        return SemanticNode(
+            control_type=(localized or control_type_name.removesuffix('Control')).title(),
+            element_type='structural',
+            name=name or localized or control_type_name.removesuffix('Control').lower(),
+            window_name=window_name,
+            bounding_box=box if box.width > 0 else None,
+        )
+
+    @staticmethod
+    def _count_outline_children(children: list[Control], parent_name: str) -> int:
+        count = 0
+        for child in children:
+            try:
+                if is_trivial_child(child.CachedControlTypeName, child.CachedName or '', parent_name):
+                    continue
+            except Exception:
+                pass
+            count += 1
+        return count
+
+    def _outline_caches(self) -> tuple[Any, Any]:
+        element_cache_req = CacheRequestFactory.create_tree_traversal_cache()
+        element_cache_req.TreeScope = TreeScope.TreeScope_Element
+        children_cache_req = CacheRequestFactory.create_tree_traversal_cache()
+        children_cache_req.TreeScope = TreeScope.TreeScope_Element | TreeScope.TreeScope_Children
+        return element_cache_req, children_cache_req
+
+    def _live_window(self, hwnd: int) -> Control:
+        try:
+            alive = bool(win32gui.IsWindow(hwnd))
+        except Exception:
+            alive = False
+        if not alive:
+            raise NodeLookupError('NODE_GONE', f'window {hwnd} no longer exists. Call Snapshot() for the current windows.')
+        try:
+            control = ControlFromHandle(hwnd)
+        except Exception as e:
+            raise NodeLookupError('NODE_GONE', f'window {hwnd} is not accessible through UI Automation: {e}') from e
+        if not control:
+            raise NodeLookupError('NODE_GONE', f'window {hwnd} is not accessible through UI Automation')
+        return control
+
+    def _locate_node(self, window: Control, node_id: str, ref: NodeRef, is_browser: bool,
+                     element_cache_req: Any, children_cache_req: Any) -> tuple[Control, tuple[int, ...], bool]:
+        """Walk the stored child path from the window and verify the element by RuntimeId.
+
+        Returns ``(element, path, in_dom)``. A sibling that moved (content inserted before it)
+        is still found by RuntimeId among its siblings; anything else is ``NODE_GONE``.
+        """
+        def gone(reason: str) -> NodeLookupError:
+            return NodeLookupError(
+                'NODE_GONE',
+                f'node {node_id} ({ref.control_type.lower()} "{ref.name}") {reason}. The window content '
+                f'changed; expand its parent again (Snapshot(node="{ref.hwnd}") for the window).',
+            )
+
+        try:
+            current = CachedControlHelper.build_cached_control(window, element_cache_req)
+            in_dom = False
+            dom_element = None
+            new_path: list[int] = []
+            last = len(ref.path) - 1
+            for step, index in enumerate(ref.path):
+                children = CachedControlHelper.get_cached_children(current, children_cache_req)
+                if step == last and ref.runtime_id is not None:
+                    match_index = next(
+                        (i for i, child in enumerate(children) if _runtime_identity(child) == ref.runtime_id),
+                        None,
+                    )
+                    if match_index is None:
+                        raise gone('is no longer there')
+                    index = match_index
+                elif index >= len(children):
+                    raise gone('is no longer there')
+                current = children[index]
+                new_path.append(index)
+                if is_browser and current.CachedAutomationId == 'RootWebArea':
+                    in_dom = True
+                    dom_element = current
+            if ref.runtime_id is not None:
+                if _runtime_identity(current) != ref.runtime_id:
+                    raise gone('was replaced by another element')
+            else:
+                name = (current.CachedName or '').strip()
+                if name != ref.name and clip_text(name) != ref.name:
+                    raise gone('was replaced by another element')
+        except NodeLookupError:
+            raise
+        except Exception as e:
+            if is_uia_dead_element_error(e) or isinstance(e, COMError):
+                raise gone('is no longer accessible') from e
+            raise
+        if dom_element is not None:
+            self.dom = dom_element
+            self.dom_bounding_box = BoundingBox.from_bounding_rectangle(dom_element.CachedBoundingRectangle)
+        located = tuple(new_path)
+        if located != ref.path:
+            self.node_registry.update_path(node_id, located)
+        return current, located, in_dom
+
+    def _check_not_excluded(self, hwnd: int) -> None:
+        excluded = _excluded_process_names()
+        if not excluded:
+            return
+        process_name = _window_process_name(hwnd)
+        if process_name and process_name.casefold() in excluded:
+            raise NodeLookupError(
+                'NODE_EXCLUDED',
+                f'window {hwnd} belongs to {process_name}, which WINDOWS_MCP_EXCLUDE_PROCESSES keeps out of UI Automation.',
+            )
+
+    def _assign_outline_ids(self, holder: SemanticNode, hwnd: int) -> list[SemanticNode]:
+        """Give every outline node an id (display order) and return them in that order."""
+        ordered: list[SemanticNode] = []
+
+        def visit(parent: SemanticNode) -> None:
+            for child in parent.children:
+                if child.path == ():
+                    child.node_id = str(hwnd)
+                elif child.path is not None:
+                    child.node_id = self.node_registry.register(NodeRef(
+                        hwnd=hwnd, path=child.path, runtime_id=child.runtime_id,
+                        control_type=child.control_type, name=child.name,
+                    ))
+                else:
+                    point = (child.center.x, child.center.y) if child.center else None
+                    child.node_id = self.node_registry.register(NodeRef(
+                        hwnd=hwnd, path=(), runtime_id=None, control_type=child.control_type,
+                        name=child.name, static_point=point,
+                    ))
+                ordered.append(child)
+                visit(child)
+
+        visit(holder)
+        return ordered
+
+    def get_outline_state(self, target: Any, depth: int) -> TreeState:
+        """Expand one window or element to `depth` outline levels (-1 = no depth limit)."""
+        self.dom = None
+        self.dom_bounding_box = None
+        self.dom_is_ia2 = False
+        self.element_budget = TreeElementBudget(resolve_max_tree_elements())
+        start_time = perf_counter()
+        hwnd, node_id = parse_node_id(target)
+        ref = self.node_registry.get(node_id) if node_id else None
+        if ref is not None and ref.static_point is not None:
+            raise NodeLookupError('BAD_NODE_ID', f'node {node_id} is a word box and has nothing to expand; use it as a Click label.')
+        window = self._live_window(hwnd)
+        self._check_not_excluded(hwnd)
+        try:
+            is_browser = self.desktop.is_window_browser(window)
+        except Exception:
+            is_browser = False
+        element_cache_req, children_cache_req = self._outline_caches()
+        window_bounding_box = window.BoundingRectangle
+        window_name = self.app_name_correction(window.Name.strip())
+        if ref is not None:
+            element, path, in_dom = self._locate_node(window, node_id, ref, is_browser, element_cache_req, children_cache_req)
+        else:
+            element, path, in_dom = window, (), False
+        holder = SemanticNode(control_type='Desktop', element_type='desktop', name='Desktop', window_name='Desktop')
+        outline = OutlineContext(hwnd=hwnd, max_depth=depth)
+        interactive_nodes, scrollable_nodes, dom_interactive_nodes, dom_informative_nodes = [], [], [], []
+        try:
+            self.tree_traversal(element, window_bounding_box, window_name, is_browser, interactive_nodes,
+                                scrollable_nodes, dom_interactive_nodes, dom_informative_nodes, is_dom=in_dom,
+                                is_dialog=False, element_cache_req=element_cache_req,
+                                children_cache_req=children_cache_req, current_semantic_node=holder,
+                                outline=outline, path=path, sem_depth=-1)
+        except Exception as e:
+            if is_uia_dead_element_error(e):
+                raise NodeLookupError('NODE_GONE', f'{target} disappeared while it was being read.') from e
+            raise
+        for top in holder.children:
+            prune_empty_outline(top)
+        ordered = self._assign_outline_ids(holder, hwnd)
+        labeled = [
+            TreeElementNode(name=n.node_id or '', control_type=n.control_type, bounding_box=n.bounding_box,
+                            center=n.center, window_name=n.window_name, metadata={'node_id': n.node_id})
+            for n in ordered if n.center is not None and n.bounding_box is not None
+        ]
+        end_time = perf_counter()
+        logger.info("[Tree] Outline of %s (depth %s): %d nodes in %.2fs", target, depth, len(ordered), end_time - start_time)
+        return TreeState(
+            status=True,
+            root_node=TreeElementNode(name="Desktop", control_type="PaneControl", bounding_box=self.screen_box,
+                                      center=self.screen_box.get_center(), window_name="Desktop", metadata={}),
+            dom_node=None,
+            interactive_nodes=labeled,
+            scrollable_nodes=[],
+            dom_informative_nodes=[],
+            capture_sec=end_time - start_time,
+            semantic_tree_root=holder,
+            truncated=self.element_budget.truncated,
+            element_limit=self.element_budget.limit,
+            mode='outline',
+        )
+
+    def _top_window_node(self, hwnd: int, name: str, status: str, bounding_box: Optional[BoundingBox],
+                         is_active: bool, excluded: set[str], element_cache_req: Any) -> SemanticNode:
+        metadata: dict[str, Any] = {}
+        if status:
+            metadata['status'] = status
+        if is_active:
+            metadata['active'] = True
+        collapsed = 0
+        process_name = _window_process_name(hwnd) if excluded else None
+        if process_name and process_name.casefold() in excluded:
+            metadata['excluded'] = True
+        else:
+            try:
+                control = ControlFromHandle(hwnd)
+                collapsed = len(CachedControlHelper.get_cached_children(control, element_cache_req))
+            except Exception as e:
+                logger.debug("[Tree] Could not count children of window %s: %s", hwnd, e)
+        return SemanticNode(control_type='Window', element_type='window', name=name, window_name=name,
+                            bounding_box=bounding_box, metadata=metadata, node_id=str(hwnd),
+                            collapsed=collapsed, path=())
+
+    def get_top_level_state(self, app_windows: list[tuple[Any, bool]], other_handles: list[int]) -> TreeState:
+        """One line per top-level window: id (HWND), name, state, rectangle, hidden children."""
+        self.dom = None
+        self.dom_bounding_box = None
+        self.dom_is_ia2 = False
+        self.element_budget = TreeElementBudget(resolve_max_tree_elements())
+        start_time = perf_counter()
+        excluded = _excluded_process_names()
+        element_cache_req, _ = self._outline_caches()
+        holder = SemanticNode(control_type='Desktop', element_type='desktop', name='Desktop', window_name='Desktop')
+        seen: set[int] = set()
+        for window, is_active in app_windows:
+            if window is None or window.handle in seen:
+                continue
+            seen.add(window.handle)
+            status = getattr(window.status, 'value', window.status) or ''
+            holder.add_child(self._top_window_node(window.handle, window.name, str(status), window.bounding_box,
+                                                   is_active, excluded, element_cache_req))
+        for handle in other_handles:
+            if handle in seen:
+                continue
+            seen.add(handle)
+            try:
+                control = ControlFromHandle(handle)
+                rect = control.BoundingRectangle
+                # Shell helper windows (1x1 thumbnails, 4-px edge strips) are not targets.
+                if rect.width() < 8 or rect.height() < 8:
+                    continue
+                class_name = control.ClassName or ''
+                name = self.app_name_correction(class_name)
+                if name == class_name:
+                    name = (control.Name or '').strip() or class_name
+            except Exception:
+                continue
+            holder.add_child(self._top_window_node(handle, name, '', BoundingBox.from_bounding_rectangle(rect),
+                                                   False, excluded, element_cache_req))
+        end_time = perf_counter()
+        return TreeState(
+            status=True,
+            root_node=TreeElementNode(name="Desktop", control_type="PaneControl", bounding_box=self.screen_box,
+                                      center=self.screen_box.get_center(), window_name="Desktop", metadata={}),
+            capture_sec=end_time - start_time,
+            semantic_tree_root=holder,
+            element_limit=self.element_budget.limit,
+            mode='top',
+        )
+
+    def resolve_node_center(self, target: Any) -> tuple[int, int]:
+        """Current on-screen center of an outline node, re-read from the live UI."""
+        hwnd, node_id = parse_node_id(target)
+        ref = self.node_registry.get(node_id) if node_id else None
+        if ref is not None and ref.static_point is not None:
+            return ref.static_point
+        window = self._live_window(hwnd)
+        window_box = window.BoundingRectangle
+        if ref is None:
+            box = self.iou_bounding_box(window_box, window_box)
+        else:
+            try:
+                is_browser = self.desktop.is_window_browser(window)
+            except Exception:
+                is_browser = False
+            element_cache_req, children_cache_req = self._outline_caches()
+            element, _, _ = self._locate_node(window, node_id, ref, is_browser, element_cache_req, children_cache_req)
+            box = self.iou_bounding_box(window_box, element.CachedBoundingRectangle)
+        if box.width <= 0 or box.height <= 0:
+            raise NodeLookupError(
+                'NODE_HIDDEN',
+                f'{target} has no visible area right now (minimized, scrolled away or off-screen). '
+                'Bring it into view and expand again.',
+            )
+        center = box.get_center()
+        return center.x, center.y
 
     def app_name_correction(self,window_name:str)->str:
         match window_name:

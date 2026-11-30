@@ -11,7 +11,9 @@ from windows_mcp.tools._snapshot_helpers import (
     _as_region,
     capture_desktop_state,
     build_snapshot_response,
+    resolve_tree_mode,
 )
+from windows_mcp.tree.outline import NodeLookupError
 
 logger = logging.getLogger(__name__)
 
@@ -24,7 +26,7 @@ def register(mcp, *, get_desktop, get_analytics):
     global state_tool, screenshot_tool
     @mcp.tool(
         name='Snapshot',
-        description="Take a screenshot and inspect the screen. Keywords: screenshot, screen capture, see screen, observe, look, inspect, UI elements, what's on screen. Captures complete desktop state including: system language, focused/opened windows, interactive elements (buttons, text fields, links, menus with coordinates), and scrollable areas. Set use_vision=True to include screenshot with cursor highlight. Set use_annotation=False to get a clean screenshot without bounding box overlays on UI elements (default: True, draws colored rectangles around detected elements). Set use_ui_tree=False for a faster screenshot-only snapshot when you do not need interactive or scrollable element extraction. Set width_reference_lines/height_reference_lines to overlay a grid for better spatial reasoning (make sure vision is enabled to use it). Set use_dom=True for browser content to get web page elements instead of browser UI. Set display=[0] or display=[0,1] using zero-based active Windows display indices; omit it to keep the default full-desktop behavior. Set region=[left, top, right, bottom] in virtual-desktop pixel coordinates to capture and inspect only that rectangle instead of the whole screen/display — useful when you already know which area matters and want to save tokens; region takes precedence over display when both are given, and an invalid or out-of-bounds region raises an error rather than silently capturing something else. Always call this first to understand the current desktop state before taking actions.",
+        description="Take a screenshot and inspect the screen. Keywords: screenshot, screen capture, see screen, observe, look, inspect, UI elements, what's on screen. Returns the focused/opened windows and a UI tree that is expanded step by step: without node it lists only top-level windows, each as [id] (its HWND) with name, state, rectangle and [+N] = N children not shown yet; node=\"<id>\" expands just that window or element to depth levels (default 2; -1 = no depth limit), deeper nodes again marked [+N] with ids like \"658220.12\" to expand further. The element limit (500) applies to each expansion. Pass an element id as label to Click/Type/Scroll/Move — it is re-read from the live UI; a vanished element fails with NODE_GONE, an id from an earlier backend with UNKNOWN_NODE. depth=-1 without node gives the old full tree of the active window and shell windows (one shared 500-element budget). Set use_vision=True to include screenshot with cursor highlight. Set use_annotation=False to get a clean screenshot without bounding box overlays on UI elements (default: True, draws colored rectangles around detected elements). Set use_ui_tree=False for a faster screenshot-only snapshot when you do not need interactive or scrollable element extraction. Set width_reference_lines/height_reference_lines to overlay a grid for better spatial reasoning (make sure vision is enabled to use it). Set use_dom=True for browser content to get web page elements instead of browser UI. Set display=[0] or display=[0,1] using zero-based active Windows display indices; omit it to keep the default full-desktop behavior. Set region=[left, top, right, bottom] in virtual-desktop pixel coordinates to capture and inspect only that rectangle instead of the whole screen/display — useful when you already know which area matters and want to save tokens; region takes precedence over display when both are given, and an invalid or out-of-bounds region raises an error rather than silently capturing something else. Always call this first to understand the current desktop state before taking actions.",
         annotations=ToolAnnotations(
             title="Snapshot",
             readOnlyHint=True,
@@ -43,11 +45,17 @@ def register(mcp, *, get_desktop, get_analytics):
         height_reference_line: int | None = None,
         display: list[int] | None = None,
         region: list[int] | str | None = None,
+        node: str | int | None = None,
+        depth: int | None = None,
         ctx: Context = None,
     ):
         try:
+            tree_mode, tree_depth = resolve_tree_mode(node, depth, _as_bool(use_dom))
             capture_result = capture_desktop_state(
                 get_desktop(),
+                tree_mode=tree_mode,
+                node=node,
+                depth=tree_depth,
                 use_vision=_as_bool(use_vision),
                 use_dom=_as_bool(use_dom),
                 use_annotation=_as_bool(use_annotation),
@@ -58,6 +66,8 @@ def register(mcp, *, get_desktop, get_analytics):
                 region=_as_region(region),
                 tool_name="Snapshot tool",
             )
+        except NodeLookupError:
+            raise
         except Exception as e:
             logger.warning(
                 "Snapshot failed with display=%s region=%s use_vision=%s use_dom=%s",
